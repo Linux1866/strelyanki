@@ -1,0 +1,804 @@
+name: Build APK
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+
+      - name: Create project
+        run: |
+          mkdir -p app/src/main/java/com/example/shooter
+
+          cat > settings.gradle <<'EOF'
+          pluginManagement {
+              repositories { google(); mavenCentral(); gradlePluginPortal() }
+          }
+          dependencyResolutionManagement {
+              repositories { google(); mavenCentral() }
+          }
+          rootProject.name = "Shooter"
+          include ':app'
+          EOF
+
+          cat > app/build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.5.2' }
+          android {
+              namespace 'com.example.shooter'
+              compileSdk 34
+              defaultConfig {
+                  applicationId 'com.example.shooter'
+                  minSdk 24
+                  targetSdk 34
+                  versionCode 1
+                  versionName '0.1'
+              }
+          }
+          EOF
+
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <application android:label="Стрелялка">
+                  <activity android:name=".MainActivity"
+                      android:exported="true"
+                      android:screenOrientation="sensorLandscape"
+                      android:theme="@android:style/Theme.NoTitleBar.Fullscreen">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN"/>
+                          <category android:name="android.intent.category.LAUNCHER"/>
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF
+
+          cat > app/src/main/java/com/example/shooter/MainActivity.java <<'EOF'
+          package com.example.shooter;
+
+          import android.app.Activity;
+          import android.content.Context;
+          import android.graphics.*;
+          import android.os.Bundle;
+          import android.view.*;
+          import java.util.*;
+
+          public class MainActivity extends Activity {
+              @Override
+              protected void onCreate(Bundle b) {
+                  super.onCreate(b);
+                  getWindow().getDecorView().setSystemUiVisibility(5894);
+                  setContentView(new Game(this));
+              }
+
+              static class Npc {
+                  float x, y; int hp = 3; long hitAt, deadAt; int cur;
+                  float z = 2f, vz, fx, fy, an, av;
+                  final float[][] j = new float[6][4];
+                  final ArrayList<float[]> holes = new ArrayList<>();
+                  Npc(float x, float y) { this.x = x; this.y = y; }
+              }
+
+              static class Game extends View {
+                  static final float S = 20, BX = 4.5f, BY = 11.8f, TX = 4.5f, TY = 7.5f;
+                  float px = 3, py = 10, yaw, pitch, tYaw, tPitch, vx, vy, bob, recoil, sway;
+                  float sx0, sy0, mx, my, lx, ly, eye = 1.6f, cy, sy, cp = 1, sp, f, w, h;
+                  int movePtr = -1, lookPtr = -1, firePtr = -1, slot = 1, kills = 0;
+                  final int[] size = { 30, 10, 5 }, ammo = { 30, 10, 5 }, mags = { 1, 1, 1 };
+                  final HashMap<String, int[]> blocks = new HashMap<>();
+                  final ArrayList<float[]> bits = new ArrayList<>();
+                  final String[] names = { "АК", "Пистолет", "Винтовка", "Яйцо", "Камень", "Доски", "Дерево" };
+                  final int[] colors = { 0xff8a4b22, 0xff4a4f58, 0xff3d5a30, 0xffe8e0c8, 0xff808083, 0xffb98a50, 0xff6b4a2a };
+                  long last, now, shotAt, reloadAt;
+                  final long[] taken = new long[3];
+                  final ArrayList<Npc> npcs = new ArrayList<>();
+                  final ArrayList<float[]> holes = new ArrayList<>();
+                  final Random rnd = new Random();
+                  final Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
+                  final Path path = new Path();
+
+                  Game(Context c) { super(c); }
+
+                  float[] cam(float x, float y, float z) {
+                      float rx = x - px, ry = y - py, rz = z - eye;
+                      float fw = rx * cy + ry * sy;
+                      return new float[]{ -rx * sy + ry * cy, rz * cp - fw * sp, fw * cp + rz * sp };
+                  }
+                  float scrX(float[] a) { return w / 2 + a[0] / a[2] * f; }
+                  float scrY(float[] a) { return h / 2 - a[1] / a[2] * f; }
+
+                  // многоугольник в 3D с обрезкой по ближней плоскости
+                  void poly(Canvas c, int color, float... v) {
+                      int n = v.length / 3, count = 0;
+                      path.rewind();
+                      float[] a = cam(v[v.length - 3], v[v.length - 2], v[v.length - 1]);
+                      for (int i = 0; i < n; i++) {
+                          float[] b = cam(v[i * 3], v[i * 3 + 1], v[i * 3 + 2]);
+                          if ((a[2] > .08f) != (b[2] > .08f)) {
+                              float t = (.08f - a[2]) / (b[2] - a[2]);
+                              float[] m = { a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, .08f };
+                              if (count++ == 0) path.moveTo(scrX(m), scrY(m)); else path.lineTo(scrX(m), scrY(m));
+                          }
+                          if (b[2] > .08f) {
+                              if (count++ == 0) path.moveTo(scrX(b), scrY(b)); else path.lineTo(scrX(b), scrY(b));
+                          }
+                          a = b;
+                      }
+                      p.setColor(color);
+                      if (count > 2) c.drawPath(path, p);
+                  }
+
+                  int shade(int c, float k) {
+                      return Color.rgb((int) (Color.red(c) * k), (int) (Color.green(c) * k), (int) (Color.blue(c) * k));
+                  }
+
+                  // коробка: центр (ox,oy), поворот a, размеры вперёд/вбок/вверх
+                  void box(Canvas c, int col, float ox, float oy, float a, float f0, float f1,
+                           float r0, float r1, float z0, float z1) {
+                      float co = (float) Math.cos(a), si = (float) Math.sin(a);
+                      float ef = (px - ox) * co + (py - oy) * si, er = -(px - ox) * si + (py - oy) * co;
+                      float[] x = new float[4], y = new float[4];
+                      for (int i = 0; i < 4; i++) {
+                          float fw = i == 1 || i == 2 ? f1 : f0, rt = i > 1 ? r1 : r0;
+                          x[i] = ox + fw * co - rt * si;
+                          y[i] = oy + fw * si + rt * co;
+                      }
+                      boolean[] vis = { er < r0, ef > f1, er > r1, ef < f0 };
+                      for (int i = 0; i < 4; i++) {
+                          int k = (i + 1) % 4;
+                          if (vis[i]) poly(c, shade(col, i % 2 == 0 ? .8f : .65f),
+                                  x[i], y[i], z0, x[k], y[k], z0, x[k], y[k], z1, x[i], y[i], z1);
+                      }
+                      if (eye > z1) poly(c, col, x[0], y[0], z1, x[1], y[1], z1, x[2], y[2], z1, x[3], y[3], z1);
+                  }
+
+                  // дырка: точка + ось поверхности (0=x, 1=y, 2=z)
+                  void hole(Canvas c, float[] q) {
+                      float[] v = new float[24];
+                      for (int i = 0; i < 8; i++) {
+                          float[] d = { q[0], q[1], q[2] };
+                          int ax = (int) q[3];
+                          d[(ax + 1) % 3] += .045f * (float) Math.cos(i * .785f);
+                          d[(ax + 2) % 3] += .045f * (float) Math.sin(i * .785f);
+                          System.arraycopy(d, 0, v, i * 3, 3);
+                      }
+                      poly(c, 0xff111111, v);
+                  }
+
+                  float dist(float x, float y) { return (float) Math.hypot(x - px, y - py); }
+
+                  final ArrayList<float[]> faces = new ArrayList<>(), shells = new ArrayList<>();
+              Bitmap bmp; Canvas bc; float roll, rollV;
+              final float[] mesh = new float[25 * 15 * 2];
+
+              // грань в координатах камеры: освещение + сортировка по глубине
+              void face(int col, float light, float bias, float[]... v) {
+                  float[] r = new float[v.length * 2 + 2];
+                  float z = 0;
+                  for (int i = 0; i < v.length; i++) {
+                      if (v[i][2] < .08f) return;
+                      z += v[i][2];
+                      r[i * 2 + 2] = scrX(v[i]); r[i * 2 + 3] = scrY(v[i]);
+                  }
+                  r[0] = z / v.length + bias;
+                  r[1] = shade(col, Math.max(0, Math.min(1, light))) & 0xffffff;
+                  faces.add(r);
+              }
+
+              void flush(Canvas c) {
+                  faces.sort((a, b) -> Float.compare(b[0], a[0]));
+                  p.setStyle(Paint.Style.FILL_AND_STROKE);
+                  p.setStrokeWidth(1.2f);
+                  for (float[] r : faces) {
+                      path.rewind();
+                      path.moveTo(r[2], r[3]);
+                      for (int i = 4; i < r.length; i += 2) path.lineTo(r[i], r[i + 1]);
+                      path.close();
+                      p.setColor(0xff000000 | (int) r[1]);
+                      c.drawPath(path, p);
+                  }
+                  p.setStyle(Paint.Style.FILL);
+                  faces.clear();
+              }
+
+              float[] norm(float x, float y, float z) {
+                  float l = (float) Math.sqrt(x * x + y * y + z * z) + 1e-6f;
+                  return new float[]{ x / l, y / l, z / l };
+              }
+
+              // гладкая скруглённая деталь между двумя точками
+              void limb(int col, float[] a, float[] b, float ra, float rb) {
+                  float[] d = norm(b[0] - a[0], b[1] - a[1], b[2] - a[2]);
+                  float[] u = Math.abs(d[1]) < .9f ? norm(-d[2], 0, d[0]) : norm(d[1], -d[0], 0);
+                  float[] v = { d[1] * u[2] - d[2] * u[1], d[2] * u[0] - d[0] * u[2], d[0] * u[1] - d[1] * u[0] };
+                  float[][] ring = { { -.8f, .45f }, { -.4f, .88f }, { 0, 1 }, { 0, 1 }, { .4f, .88f }, { .8f, .45f } };
+                  float[][][] pt = new float[6][10][3];
+                  for (int i = 0; i < 6; i++) {
+                      float[] o = i < 3 ? a : b;
+                      float r = i < 3 ? ra : rb;
+                      for (int k = 0; k < 10; k++) {
+                          float co = (float) Math.cos(k * .628f), si = (float) Math.sin(k * .628f);
+                          for (int q = 0; q < 3; q++)
+                              pt[i][k][q] = o[q] + d[q] * ring[i][0] * r + (u[q] * co + v[q] * si) * ring[i][1] * r;
+                      }
+                  }
+                  for (int i = 0; i < 5; i++) for (int k = 0; k < 10; k++) {
+                      int m = (k + 1) % 10;
+                      float co = (float) Math.cos(k * .628f + .314f), si = (float) Math.sin(k * .628f + .314f);
+                      float nx = u[0] * co + v[0] * si, ny = u[1] * co + v[1] * si, nz = u[2] * co + v[2] * si;
+                      float[] q = pt[i][k];
+                      if (nx * q[0] + ny * q[1] + nz * q[2] > 0) continue;
+                      face(col, .45f + .55f * Math.max(0, -.4f * nx + .7f * ny - .6f * nz), 0,
+                              pt[i][k], pt[i][m], pt[i + 1][m], pt[i + 1][k]);
+                  }
+                  face(col, .6f, 0, pt[0]);
+                  face(col, .6f, 0, pt[5]);
+              }
+
+              // точка тела нпс: вбок, вперёд (к игроку), вверх; мёртвый падает назад
+              float[] npt(Npc n, float r, float fw, float z) {
+                      float[] d = norm(px - n.x, py - n.y, 0);
+                      float w = n.cur == 0 ? 1 : n.cur == 1 ? .8f : n.cur < 4 ? Math.max(0, 1.5f - z) * 1.4f : Math.max(0, .95f - z);
+                      float x = n.x - d[1] * r + d[0] * fw + n.j[n.cur][0] * w;
+                      float y = n.y + d[0] * r + d[1] * fw + n.j[n.cur][1] * w;
+                      float lean = z * (float) Math.sin(n.an);
+                      return cam(x + n.fx * lean, y + n.fy * lean, n.z + z * (float) Math.cos(n.an) + .12f * (float) Math.sin(n.an));
+                  }
+
+                  void part(int c, Npc n, float r1, float f1, float z1, float r2, float f2, float z2, float a, float b) {
+                  limb(c, npt(n, r1, f1, z1), npt(n, r2, f2, z2), a, b);
+              }
+
+              void drawNpc(Canvas c, Npc n) {
+                      int o = 0xffff7a00;
+                      float[] sh = new float[36];
+                      for (int i = 0; i < 12; i++) {
+                          sh[i * 3] = n.x + .4f * (float) Math.cos(i * .524f);
+                          sh[i * 3 + 1] = n.y + .4f * (float) Math.sin(i * .524f);
+                          sh[i * 3 + 2] = .01f;
+                      }
+                      poly(c, 0x66000000, sh);
+                      for (int s = -1; s <= 1; s += 2) {
+                          n.cur = s < 0 ? 4 : 5;
+                          part(o, n, s * .11f, 0, .92f, s * .13f, .02f, .5f, .095f, .065f);
+                          part(o, n, s * .13f, .02f, .5f, s * .14f, 0, .1f, .065f, .048f);
+                          part(o, n, s * .14f, -.03f, .05f, s * .14f, .14f, .045f, .06f, .045f);
+                          n.cur = s < 0 ? 2 : 3;
+                          part(o, n, s * .21f, 0, 1.38f, s * .29f, -.01f, 1.1f, .065f, .048f);
+                          part(o, n, s * .29f, -.01f, 1.1f, s * .3f, .08f, .86f, .046f, .032f);
+                          part(o, n, s * .3f, .08f, .85f, s * .3f, .1f, .77f, .037f, .022f);
+                      }
+                      n.cur = 1;
+                      part(o, n, -.08f, 0, .93f, .08f, 0, .93f, .11f, .11f);
+                      part(o, n, 0, 0, .98f, 0, .01f, 1.3f, .13f, .165f);
+                      part(o, n, -.15f, 0, 1.37f, .15f, 0, 1.37f, .09f, .09f);
+                      n.cur = 0;
+                      part(o, n, 0, 0, 1.43f, 0, 0, 1.54f, .055f, .052f);
+                      part(o, n, 0, 0, 1.58f, 0, .01f, 1.66f, .095f, .11f);
+                      for (int s = -1; s <= 1; s += 2)
+                          part(0xff33180a, n, s * .035f, .105f, 1.64f, s * .045f, .105f, 1.64f, .01f, .01f);
+                      for (float[] q : n.holes) {
+                          n.cur = (int) q[3];
+                          float[] m = npt(n, q[0], q[1], q[2]);
+                          float[][] v = new float[8][];
+                          for (int i = 0; i < 8; i++) v[i] = new float[]{ m[0] + .018f * (float) Math.cos(i * .785f),
+                                  m[1] + .018f * (float) Math.sin(i * .785f), m[2] };
+                          face(0xff4a0d05, 1, -.2f, v);
+                      }
+                      flush(c);
+                  }
+
+                  void drawBlock(Canvas c, int[] b) {
+                      int x = b[0], y = b[1], z = b[2], t = b[3];
+                      box(c, colors[t], x + .5f, y + .5f, 0, -.5f, .5f, -.5f, .5f, z, z + 1);
+                      int line = shade(colors[t], .45f);
+                      float ex = px < x ? x : px > x + 1 ? x + 1 : -999;
+                      float ey = py < y ? y : py > y + 1 ? y + 1 : -999;
+                      for (int i = 0; i < 4; i++) {
+                          float o = .12f + i * .23f;
+                          if (t == 4) {
+                              float u = (i * .37f + x * .13f) % .7f, v = (i * .53f + y * .19f) % .7f;
+                              if (ex != -999) poly(c, line, ex, y + u, z + v, ex, y + u + .2f, z + v, ex, y + u + .1f, z + v + .14f);
+                              if (ey != -999) poly(c, line, x + u, ey, z + v, x + u + .2f, ey, z + v, x + u + .1f, ey, z + v + .14f);
+                          } else if (t == 5) {
+                              if (ex != -999) poly(c, line, ex, y, z + o, ex, y + 1, z + o, ex, y + 1, z + o + .025f, ex, y, z + o + .025f);
+                              if (ey != -999) poly(c, line, x, ey, z + o, x + 1, ey, z + o, x + 1, ey, z + o + .025f, x, ey, z + o + .025f);
+                          } else {
+                              if (ex != -999) poly(c, line, ex, y + o, z, ex, y + o + .06f, z, ex, y + o + .06f, z + 1, ex, y + o, z + 1);
+                              if (ey != -999) poly(c, line, x + o, ey, z, x + o + .06f, ey, z, x + o + .06f, ey, z + 1, x + o, ey, z + 1);
+                          }
+                      }
+                  for (float[] q : holes) {
+                          boolean along = q[0] > x - .07f && q[0] < x + 1.07f && q[1] > y - .07f && q[1] < y + 1.07f
+                                  && q[2] > z - .07f && q[2] < z + 1.07f;
+                          if (along && (q[3] == 0 && Math.abs(q[0] - ex) < .07f || q[3] == 1 && Math.abs(q[1] - ey) < .07f
+                                  || q[3] == 2 && eye > z + 1 && Math.abs(q[2] - z - 1) < .07f)) hole(c, q);
+                      }
+                  }
+
+                  boolean solid(float x, float y) {
+                      if (Math.abs(x - TX) < .8f && Math.abs(y - TY) < 1.2f) return true;
+                      for (float a = -.28f; a < .3f; a += .56f)
+                          for (float b = -.28f; b < .3f; b += .56f)
+                              for (int z = 0; z < 2; z++)
+                                  if (blocks.containsKey(key((int) Math.floor(x + a), (int) Math.floor(y + b), z))) return true;
+                      return false;
+                  }
+
+                  String key(int x, int y, int z) { return x + "," + y + "," + z; }
+
+                  void spark(float x, float y, float z, int col) {
+                      for (int i = 0; i < 9; i++)
+                          bits.add(new float[]{ x, y, z, rnd.nextFloat() * 2 - 1, rnd.nextFloat() * 2 - 1,
+                                  rnd.nextFloat() * 2, .7f, col });
+                  }
+
+                  void drawTable(Canvas c) {
+                      for (int i = 0; i < 4; i++) {
+                          float a = i < 2 ? -.4f : .4f, b = i % 2 == 0 ? -.8f : .8f;
+                          box(c, 0xff5a3a20, TX, TY, 0, a - .05f, a + .05f, b - .05f, b + .05f, 0, .85f);
+                      }
+                      box(c, 0xff8a5a30, TX, TY, 0, -.5f, .5f, -.9f, .9f, .85f, .93f);
+                      for (int i = 0; i < 3; i++) {
+                          if (now - taken[i] < 10000) continue;
+                          box(c, 0xff222428, TX, TY + (i - 1) * .5f, 0, -.15f, .15f, -.05f, .05f, .93f, .99f);
+                          box(c, 0xffd4a017, TX, TY + (i - 1) * .5f, 0, .15f, .2f, -.04f, .04f, .94f, .98f);
+                      }
+                  }
+
+                  void drawBody(Canvas c) {
+                      float step = (float) Math.sin(bob) * .12f * Math.min(1, (float) Math.hypot(vx, vy));
+                      for (int s = -1; s <= 1; s += 2) {
+                          float o = s * step, r = s * .13f;
+                          box(c, 0xff1d1a14, px, py, yaw, o - .08f, o + .2f, r - .09f, r + .09f, 0, .14f);
+                          box(c, 0xff4b5320, px, py, yaw, o - .1f, o + .08f, r - .09f, r + .09f, .14f, .85f);
+                      }
+                      box(c, 0xff2e2a1c, px, py, yaw, -.3f, 0, -.24f, .24f, .85f, .93f);
+                      box(c, 0xff55602a, px, py, yaw, -.32f, -.02f, -.25f, .25f, .93f, 1.3f);
+                      box(c, 0xff39401c, px, py, yaw, -.2f, .0f, -.2f, -.06f, 1.0f, 1.16f);
+                      box(c, 0xff6b6338, px, py, yaw, -.2f, .0f, .05f, .2f, 1.08f, 1.24f);
+                  }
+
+                  void shape(Canvas c, int col, float... v) {
+                      path.rewind();
+                      path.moveTo(v[0], v[1]);
+                      for (int i = 2; i < v.length; i += 2) path.lineTo(v[i], v[i + 1]);
+                      path.close();
+                      p.setColor(col);
+                      c.drawPath(path, p);
+                  }
+
+                  void circle(Canvas c, int col, float x, float y, float r) {
+                      p.setColor(col);
+                      c.drawCircle(x, y, r, p);
+                  }
+
+                  void text(Canvas c, String s, float x, float y, float size) {
+                      p.setColor(Color.WHITE);
+                      p.setTextSize(size);
+                      p.setTextAlign(Paint.Align.CENTER);
+                      p.setShadowLayer(4, 2, 2, Color.BLACK);
+                      c.drawText(s, x, y, p);
+                      p.clearShadowLayer();
+                  }
+
+                  float ga, gx, gy, gz;
+
+              // точка оружия с учётом подброса ствола
+              float[] g(float x, float y, float z) {
+                  float co = (float) Math.cos(ga), si = (float) Math.sin(ga);
+                  return new float[]{ gx + x - z * .12f, gy + y * co + z * si, gz + z * co - y * si };
+              }
+
+              void gbox(int col, float x, float y0, float y1, float z0, float z1, float shear) {
+                  float[][] v = new float[8][];
+                  for (int i = 0; i < 8; i++) {
+                      float y = (i & 2) == 0 ? y0 : y1;
+                      v[i] = g((i & 1) == 0 ? -x : x, y, ((i & 4) == 0 ? z0 : z1) + y * shear);
+                  }
+                  int[][] q = { { 0, 1, 3, 2 }, { 0, 2, 6, 4 }, { 2, 3, 7, 6 }, { 1, 5, 7, 3 } };
+                  float[] light = { .8f, .65f, 1, .5f };
+                  for (int i = 0; i < 4; i++) face(col, light[i], 0, v[q[i][0]], v[q[i][1]], v[q[i][2]], v[q[i][3]]);
+              }
+
+              void seg(int col, float x1, float y1, float z1, float x2, float y2, float z2, float a, float b) {
+                  limb(col, g(x1, y1, z1), g(x2, y2, z2), a, b);
+              }
+
+              void mag(float x, float y, float z, float turn, float len) {
+                      float dy = (float) Math.cos(turn) * len, dz = (float) Math.sin(turn) * len;
+                      seg(0xff26282e, x, y - dy, z - dz, x, y, z, .015f, .016f);
+                      seg(0xff26282e, x, y, z, x, y + dy, z + dz + .01f, .016f, .015f);
+                      seg(0xffd4a017, x, y + dy, z + dz, x, y + dy * 1.15f, z + dz * 1.15f, .006f, .005f);
+                  }
+
+                  void hand(float x, float y, float z) {
+                      int skin = 0xffc98f6b;
+                      seg(skin, x, y, z, x + .02f, y, z + .025f, .022f, .02f);
+                      for (int i = 0; i < 4; i++)
+                          seg(skin, x + .02f, y - .022f + i * .015f, z + .025f, x + .045f, y - .016f + i * .015f, z + .04f, .008f, .007f);
+                      seg(0xff4b5320, x - .01f, y - .02f, z - .03f, x - .15f, y - .17f, z - .16f, .03f, .05f);
+                  }
+
+                  void gun(Canvas c) {
+                      float t = reloadAt == 0 ? 0 : (now - reloadAt) / 2400f;
+                      float low = t == 0 ? 0 : (float) Math.sin(Math.PI * Math.min(1, t));
+                      gx = .06f + sway * .3f + (float) Math.cos(bob / 2) * .006f;
+                      gy = -.11f + Math.abs((float) Math.sin(bob / 2)) * .006f - low * .02f;
+                      gz = .4f - recoil * .05f;
+                      ga = recoil * .3f + low * .4f;
+                      float k = -recoil * .035f;
+                      int skin = 0xffc98f6b, metal = 0xff33363d, wood = 0xff8a4b22;
+                      if (slot < 3) {
+                          boolean seated = t == 0 || t > .88f;
+                          if (slot == 1) {
+                              for (int i = 0; i < 3; i++) gbox(0xff4a4f58, .017f, 0, .032f, -.07f + i * .06f + k, -.01f + i * .06f + k, 0);
+                              gbox(0xff2b2e34, .016f, -.018f, 0, -.06f, .1f, 0);
+                              gbox(0xff111214, .004f, .032f, .043f, .095f + k, .108f + k, 0);
+                          } else {
+                              int body = slot == 0 ? wood : 0xff3d5a30;
+                              for (int i = 0; i < 2; i++) gbox(metal, .019f, -.012f, .028f, -.06f + i * .07f, .01f + i * .07f, 0);
+                              gbox(body, .021f, -.018f, .018f, .08f, .16f, 0);
+                              gbox(body, .018f, -.05f, .01f, -.2f, -.06f, .5f);
+                              seg(metal, 0, .01f, .16f, 0, .01f, slot == 0 ? .27f : .34f, .007f, .007f);
+                              seg(metal, 0, .02f, slot == 0 ? .25f : .32f, 0, .045f, slot == 0 ? .25f : .32f, .004f, .003f);
+                              if (slot == 0) seg(metal, 0, .032f, .02f, 0, .032f, .17f, .009f, .009f);
+                              else {
+                                  seg(0xff111214, 0, .06f, -.04f, 0, .06f, .09f, .018f, .02f);
+                                  gbox(metal, .006f, .028f, .045f, .01f, .03f, 0);
+                              }
+                              if (t == 0) hand(-.035f, -.022f, .1f);
+                          }
+                          gbox(0xff202227, .016f, -.11f, -.018f, -.055f, -.005f, .3f);
+                          if (seated && slot != 1) mag(0, -.06f - (t > 0 ? (1 - t) * .1f : 0), .045f, -.25f, .045f);
+                      } else if (slot == 3) {
+                          seg(0xffe8e0c8, 0, .0f, .02f, 0, .035f, .02f, .035f, .025f);
+                      } else {
+                          gbox(colors[slot], .045f, -.03f, .06f, -.02f, .07f, 0);
+                      }
+                      for (int i = 0; i < 3; i++) {
+                          float y = -.052f - i * .02f, z = -.012f + y * .3f;
+                          seg(skin, .026f, y, z - .03f, .019f, y, z + .016f, .012f, .0105f);
+                          seg(skin, .019f, y, z + .016f, -.012f, y - .002f, z + .018f, .0105f, .0095f);
+                          seg(skin, -.012f, y - .002f, z + .018f, -.023f, y - .004f, z, .0095f, .008f);
+                      }
+                      seg(skin, .024f, -.025f, -.035f, .021f, -.033f, .025f, .012f, .01f);
+                      seg(skin, -.022f, -.028f, -.06f, -.024f, -.014f, -.022f, .015f, .011f);
+                      seg(skin, .012f, -.05f, -.06f, .018f, -.1f, -.07f, .028f, .03f);
+                      seg(0xff4b5320, .022f, -.11f, -.08f, .12f, -.19f, -.17f, .037f, .055f);
+                      if (t > 0 && slot < 3) {
+                          if (t < .3f) {
+                              float u = t / .3f;
+                              mag(-.02f * u, -.07f - u * u * .35f, .01f, u * 2, .04f);
+                          } else if (t < .45f) {
+                              float u = (t - .3f) / .15f;
+                              hand(-.06f - .03f * u, -.07f - .15f * u, .05f);
+                          } else if (t < .75f) {
+                              float u = (t - .45f) / .3f, up = 4 * u * (1 - u);
+                              mag(-.07f, -.13f + .03f * u + up * .15f, .05f, u * 6.283f, .04f);
+                              hand(-.09f, -.19f + .05f * u, .04f);
+                          } else if (t < .88f) {
+                              float u = (t - .75f) / .13f;
+                              float x = -.07f * (1 - u), y = -.1f - .02f * (float) Math.sin(3.14f * u), z = .05f - .05f * u;
+                              mag(x, y, z, -.25f * u, .04f);
+                              hand(x - .025f, y - .03f, z);
+                          } else hand(-.035f, -.14f, -.02f);
+                      }
+                      for (float[] e : shells)
+                          limb(0xffd4a017, new float[]{ e[0], e[1], e[2] },
+                                  new float[]{ e[0] + .012f, e[1] + .006f, e[2] }, .004f, .004f);
+                      float[] m = g(0, .012f, slot == 1 ? .14f : slot == 0 ? .29f : .36f);
+                      flush(c);
+                      if (slot < 3 && now - shotAt < 55) {
+                          for (int i = 4; i > 0; i--)
+                              circle(c, Color.argb(70 + (4 - i) * 55, 255, 120 + (4 - i) * 40, 40),
+                                      scrX(m), scrY(m), h * .022f * i * (.8f + rnd.nextFloat() * .4f));
+                      }
+                  }
+
+                  // искажение широкоугольной камеры
+              void lens(Canvas c) {
+                  float a = w / h;
+                  int n = 0;
+                  for (int y = 0; y <= 14; y++) for (int x = 0; x <= 24; x++) {
+                      float u = x / 12f - 1, v = y / 7f - 1;
+                      float k = 1.13f - .2f * (u * u * a * a + v * v) / (a * a + 1);
+                      mesh[n++] = w / 2 * (1 + u * k);
+                      mesh[n++] = h / 2 * (1 + v * k);
+                  }
+                  c.drawColor(Color.BLACK);
+                  c.drawBitmapMesh(bmp, 24, 14, mesh, 0, null, 0, p);
+                  p.setShader(new RadialGradient(w / 2, h / 2, w * .62f,
+                          new int[]{ 0, 0, 0xdd000000 }, new float[]{ 0, .55f, 1 }, Shader.TileMode.CLAMP));
+                  c.drawRect(0, 0, w, h, p);
+                  p.setShader(null);
+                  p.setColor(0x14ffffff);
+                  for (int i = 0; i < 250; i++) {
+                      float x = rnd.nextFloat() * w, y = rnd.nextFloat() * h;
+                      c.drawRect(x, y, x + 3, y + 3, p);
+                  }
+                  if (now / 600 % 2 == 0) circle(c, Color.RED, w * .05f, h * .08f, h * .018f);
+                  text(c, "REC  BODYCAM 01", w * .17f, h * .1f, h * .045f);
+        
+              }
+
+                  @Override
+                  protected void onDraw(Canvas c) {
+                      now = System.currentTimeMillis();
+                      float dt = last == 0 ? 0 : Math.min(.05f, (now - last) / 1000f);
+                      last = now;
+                      w = getWidth(); h = getHeight();
+                      f = w / 2 / (float) Math.tan(Math.toRadians(37));
+
+                      float k = 1 - (float) Math.exp(-18 * dt), km = 1 - (float) Math.exp(-9 * dt);
+                      float old = yaw;
+                      yaw += (tYaw - yaw) * k;
+                      pitch += (tPitch - pitch) * k;
+                      sway += (Math.max(-.08f, Math.min(.08f, (old - yaw) * .8f)) - sway) * km;
+                      recoil *= (float) Math.exp(-11 * dt);
+                      float co = (float) Math.cos(yaw), si = (float) Math.sin(yaw);
+                      vx += ((-my * co - mx * si) * 3.8f - vx) * km;
+                      vy += ((-my * si + mx * co) * 3.8f - vy) * km;
+                      if (!solid(px + vx * dt, py)) px += vx * dt;
+                      if (!solid(px, py + vy * dt)) py += vy * dt;
+                      bob += (float) Math.hypot(vx, vy) * dt * 2.8f;
+                      eye = 1.6f + (float) Math.sin(bob) * .015f;
+                      cy = (float) Math.cos(yaw); sy = (float) Math.sin(yaw);
+                      cp = (float) Math.cos(pitch); sp = (float) Math.sin(pitch);
+                      if (reloadAt > 0 && now - reloadAt > 2400) { reloadAt = 0; ammo[slot] = size[slot]; mags[slot]--; }
+                      if (firePtr >= 0 && slot == 0) shoot();
+                      for (Npc n : npcs) {
+                          n.vz -= 9.8f * dt; n.z += n.vz * dt;
+                          if (n.z < 0) { n.z = 0; n.vz = n.vz < -2 ? -n.vz * .25f : 0; }
+                          for (float[] q : n.j) for (int i = 0; i < 2; i++) {
+                              q[i + 2] += (-q[i] * 130 - q[i + 2] * 9) * dt;
+                              q[i] += q[i + 2] * dt;
+                          }
+                          if (n.deadAt > 0) {
+                              n.av += 9f * (float) Math.sin(n.an + .15f) * dt;
+                              n.an += n.av * dt;
+                              if (n.an > 1.5f) { n.an = 1.5f; n.av = n.av > .7f ? -n.av * .3f : 0; }
+                          }
+                      }
+                      for (float[] q : bits) {
+                          q[5] -= 9.8f * dt; q[6] -= dt;
+                          for (int i = 0; i < 3; i++) q[i] += q[i + 3] * dt;
+                      }
+                      bits.removeIf(q -> q[6] < 0 || q[2] < 0);
+
+                      if (bmp == null || bmp.getWidth() != (int) (w * .6f)) {
+                  bmp = Bitmap.createBitmap((int) (w * .6f), (int) (h * .6f), Bitmap.Config.ARGB_8888);
+                  bc = new Canvas(bmp);
+              }
+              rollV += (-roll * 140 - rollV * 11) * dt;
+              roll += rollV * dt;
+              for (float[] e : shells) {
+                  e[4] -= 2.5f * dt;
+                  for (int i = 0; i < 3; i++) e[i] += e[i + 3] * dt;
+              }
+              shells.removeIf(e -> e[1] < -.6f);
+              npcs.removeIf(n -> n.deadAt > 0 && now - n.deadAt > 6000);
+              Canvas screen = c;
+              c = bc;
+              c.save();
+              c.scale(.6f, .6f);
+              c.rotate(roll + (float) Math.sin(bob / 2) * .7f, w / 2, h / 2);
+              c.drawColor(0xff7fb2e0);
+                      p.setShader(new LinearGradient(0, 0, 0, h * .7f, 0xff3f74b8, 0xffcfe2f2, Shader.TileMode.CLAMP));
+                      c.drawRect(-w, -h, 2 * w, 2 * h, p);
+                      p.setShader(null);
+                      float ox = (float) Math.floor(px / 2) * 2, oy = (float) Math.floor(py / 2) * 2;
+                      poly(c, 0xff5b5c52, ox - 60, oy - 60, 0, ox + 60, oy - 60, 0, ox + 60, oy + 60, 0, ox - 60, oy + 60, 0);
+                      for (int i = -30; i <= 30; i += 2) {
+                          float x = ox + i, y = oy + i, t = .015f;
+                          poly(c, 0xff3a3a32, x - t, oy - 30, 0, x + t, oy - 30, 0, x + t, oy + 30, 0, x - t, oy + 30, 0);
+                          poly(c, 0xff3a3a32, ox - 30, y - t, 0, ox - 30, y + t, 0, ox + 30, y + t, 0, ox + 30, y - t, 0);
+                      }
+                      for (float[] q : holes) if (q[2] == 0) hole(c, q);
+
+                      ArrayList<Object> all = new ArrayList<>(npcs);
+                      all.add("table");
+                      for (int[] b : blocks.values()) if (dist(b[0], b[1]) < 30) all.add(b);
+                      all.sort((a, b) -> Float.compare(far(b), far(a)));
+                      for (Object o : all) {
+                          if (o instanceof Npc) drawNpc(c, (Npc) o);
+                          else if (o instanceof int[]) drawBlock(c, (int[]) o);
+                          else drawTable(c);
+                      }
+                      for (float[] q : bits) {
+                          float[] m = cam(q[0], q[1], q[2]);
+                          if (m[2] > .2f) circle(c, (int) q[7] | 0xff000000, scrX(m), scrY(m), .018f * f / m[2]);
+                      }
+                      drawBody(c);
+                      gun(c);
+              c.restore();
+              c = screen;
+              lens(c);
+              circle(c, 0xccffffff, w / 2, h / 2, 4);
+                      circle(c, 0x99ff3333, w * .88f, h * .66f, h * .11f);
+                      text(c, slot < 3 ? "ОГОНЬ" : "СТАВИТЬ", w * .88f, h * .68f, h * .04f);
+                      if (slot < 3) {
+                          circle(c, 0x99555555, w * .88f, h * .4f, h * .08f);
+                          text(c, "⟳", w * .88f, h * .43f, h * .08f);
+                          text(c, ammo[slot] + " / " + size[slot], w * .9f, h * .1f, h * .08f);
+                          text(c, "обойм: " + mags[slot], w * .9f, h * .17f, h * .045f);
+                      }
+                      for (int i = 0; i < 7; i++) {
+                          float l = w / 2 + (i - 3.5f) * h * .14f;
+                          p.setColor(i == slot ? 0xddffffff : 0x88000000);
+                          c.drawRect(l, h * .85f, l + h * .13f, h * .98f, p);
+                          p.setColor(colors[i]);
+                          c.drawRect(l + h * .02f, h * .87f, l + h * .11f, h * .93f, p);
+                          text(c, names[i], l + h * .065f, h * .965f, h * .025f);
+                      }
+                      text(c, "Убито: " + kills, w / 2, h * .08f, h * .05f);
+                      if (movePtr >= 0) {
+                          circle(c, 0x44ffffff, sx0, sy0, h * .14f);
+                          circle(c, 0xaaffffff, sx0 + mx * h * .14f, sy0 + my * h * .14f, h * .05f);
+                      }
+                      postInvalidateOnAnimation();
+                  }
+
+                  float far(Object o) {
+                      if (o instanceof Npc) return dist(((Npc) o).x, ((Npc) o).y);
+                      if (o instanceof int[]) {
+                          int[] b = (int[]) o;
+                          return (float) Math.hypot(dist(b[0] + .5f, b[1] + .5f), b[2] + .5f - eye);
+                      }
+                      return dist(TX, TY);
+                  }
+
+                  void reload() {
+                      if (slot < 3 && reloadAt == 0 && ammo[slot] < size[slot] && mags[slot] > 0) reloadAt = now;
+                  }
+
+                  void shoot() {
+                      float[] o = { px, py, eye }, d = { cy * cp, sy * cp, sp };
+                      if (slot >= 3) { use(o, d); return; }
+                      if (reloadAt > 0 || now - shotAt < (slot == 0 ? 100 : slot == 1 ? 220 : 900)) return;
+                      if (ammo[slot] == 0) { reload(); return; }
+                      ammo[slot]--; shotAt = now; recoil = slot == 2 ? 1.5f : slot == 0 ? .7f : 1;
+                      rollV += (rnd.nextFloat() - .5f) * 80;
+                      shells.add(new float[]{ .09f, -.08f, .4f, .35f + rnd.nextFloat() * .2f, .5f, -.05f });
+                      float best = d[2] < 0 ? -o[2] / d[2] : 100;
+                      int axis = 2; boolean onBlock = false;
+                      for (float s = 0; s < Math.min(best, 40); s += .04f) {
+                          float x = o[0] + d[0] * s, y = o[1] + d[1] * s, z = o[2] + d[2] * s;
+                          if (z >= 0 && blocks.containsKey(key((int) Math.floor(x), (int) Math.floor(y), (int) z))) {
+                              float ax = Math.abs(x - Math.round(x)), ay = Math.abs(y - Math.round(y)), az = Math.abs(z - Math.round(z));
+                              axis = ax < ay && ax < az ? 0 : ay < az ? 1 : 2;
+                              best = s - .05f; onBlock = true;
+                              break;
+                          }
+                      }
+                      Npc target = null;
+                      for (Npc n : npcs) {
+                          if (n.deadAt > 0) continue;
+                          float[] box = { n.x - .3f, n.y - .3f, n.z, n.x + .3f, n.y + .3f, n.z + 1.77f };
+                          float in = 0, out = best;
+                          for (int i = 0; i < 3; i++) {
+                              float a = (box[i] - o[i]) / d[i], z = (box[i + 3] - o[i]) / d[i];
+                              in = Math.max(in, Math.min(a, z));
+                              out = Math.min(out, Math.max(a, z));
+                          }
+                          if (in <= out && in < best) { best = in; target = n; }
+                      }
+                      float x = o[0] + d[0] * best, y = o[1] + d[1] * best, z = o[2] + d[2] * best;
+                      if (target != null) {
+                          Npc n = target;
+                          float[] t = norm(px - n.x, py - n.y, 0);
+                          float s = best + .25f;
+                          float hx = o[0] + d[0] * s - n.x, hy = o[1] + d[1] * s - n.y, hz = o[2] + d[2] * s - n.z;
+                          float r = -t[1] * hx + t[0] * hy;
+                          int part = hz > 1.43f ? 0 : hz < .9f ? (r < 0 ? 4 : 5) : Math.abs(r) > .2f ? (r < 0 ? 2 : 3) : 1;
+                          float force = slot == 2 ? 4 : 2.2f;
+                          n.j[part][2] += d[0] * force;
+                          n.j[part][3] += d[1] * force;
+                          n.holes.add(new float[]{ r, part == 0 ? .11f : .17f, hz, part });
+                          spark(x, y, z, 0xffb02010);
+                          n.hp -= slot == 2 || part == 0 ? 3 : 1;
+                          if (n.hp <= 0) {
+                              n.deadAt = now; kills++;
+                              float[] dir = norm(d[0], d[1], 0);
+                              n.fx = dir[0]; n.fy = dir[1]; n.av = force * .5f;
+                          }
+                      } else if (best < 99) {
+                          if (!onBlock) holes.add(new float[]{ x, y, 0, 2 });
+                          else holes.add(new float[]{ x, y, z, axis });
+                          if (holes.size() > 60) holes.remove(0);
+                          spark(x, y, z + .02f, 0xffc8b890);
+                      }
+                      tPitch = Math.min(1.3f, tPitch + (slot == 2 ? .08f : .025f));
+                      tYaw += (rnd.nextFloat() - .5f) * .03f;
+                  }
+
+                  void use(float[] o, float[] d) {
+                      if (now - shotAt < 250) return;
+                      int[] prev = null;
+                      for (float s = .5f; s < 6; s += .04f) {
+                          int x = (int) Math.floor(o[0] + d[0] * s), y = (int) Math.floor(o[1] + d[1] * s);
+                          float z = o[2] + d[2] * s;
+                          if (z < 0 || blocks.containsKey(key(x, y, (int) z))) break;
+                          prev = new int[]{ x, y, (int) z, slot };
+                      }
+                      if (prev == null) return;
+                      shotAt = now;
+                      if (slot == 3) {
+                          npcs.add(new Npc(prev[0] + .5f, prev[1] + .5f));
+                      } else if (dist(prev[0] + .5f, prev[1] + .5f) > 1) {
+                          blocks.put(key(prev[0], prev[1], prev[2]), prev);
+                      }
+                  }
+
+                  boolean in(float x, float y, float a, float b, float r) {
+                      return Math.hypot(x - a, y - b) < h * r;
+                  }
+
+                  boolean tapMag(float x, float y) {
+                      if (dist(TX, TY) > 2.5f) return false;
+                      for (int i = 0; i < 3; i++) {
+                          float[] a = cam(TX, TY + (i - 1) * .5f, .96f);
+                          if (now - taken[i] >= 10000 && a[2] > .1f && in(x, y, scrX(a), scrY(a), .09f)) {
+                              taken[i] = now; mags[slot < 3 ? slot : 1]++;
+                              return true;
+                          }
+                      }
+                      return false;
+                  }
+
+                  @Override
+                  public boolean onTouchEvent(MotionEvent e) {
+                      int act = e.getActionMasked(), i = e.getActionIndex(), id = e.getPointerId(i);
+                      if (act == MotionEvent.ACTION_DOWN || act == MotionEvent.ACTION_POINTER_DOWN) {
+                          float x = e.getX(i), y = e.getY(i);
+                          if (y > h * .84f && Math.abs(x - w / 2) < h * .49f) {
+                              int n = (int) ((x - w / 2) / (h * .14f) + 3.5f);
+                              if (n >= 0 && n < 7) { slot = n; reloadAt = 0; }
+                          }
+                          else if (in(x, y, w * .88f, h * .66f, .12f)) {
+                              firePtr = id; shoot();
+                              lookPtr = id; lx = x; ly = y;
+                          }
+                          else if (in(x, y, w * .88f, h * .4f, .1f)) reload();
+                          else if (tapMag(x, y)) return true;
+                          else if (x < w / 2) { movePtr = id; sx0 = x; sy0 = y; }
+                          else { lookPtr = id; lx = x; ly = y; }
+                      } else if (act == MotionEvent.ACTION_MOVE) {
+                          for (int k = 0; k < e.getPointerCount(); k++) {
+                              int pid = e.getPointerId(k);
+                              if (pid == movePtr) {
+                                  mx = Math.max(-1, Math.min(1, (e.getX(k) - sx0) / (h * .14f)));
+                                  my = Math.max(-1, Math.min(1, (e.getY(k) - sy0) / (h * .14f)));
+                              } else if (pid == lookPtr) {
+                                  tYaw += (e.getX(k) - lx) / w * 3.5f;
+                                  tPitch = Math.max(-1.3f, Math.min(1.3f, tPitch - (e.getY(k) - ly) / w * 3f));
+                                  lx = e.getX(k); ly = e.getY(k);
+                              }
+                          }
+                      } else if (act == MotionEvent.ACTION_UP || act == MotionEvent.ACTION_POINTER_UP
+                              || act == MotionEvent.ACTION_CANCEL) {
+                          if (id == movePtr || act == MotionEvent.ACTION_CANCEL) { movePtr = -1; mx = 0; my = 0; }
+                          if (id == lookPtr || act == MotionEvent.ACTION_CANCEL) lookPtr = -1;
+                          if (id == firePtr || act == MotionEvent.ACTION_CANCEL) firePtr = -1;
+                      }
+                      return true;
+                  }
+              }
+          }
+          EOF
+
+      - name: Build
+        run: gradle assembleDebug --no-daemon
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: shooter-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
